@@ -1,0 +1,120 @@
+name: Sauvegarde BigQuery
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 22 * * *'
+      timezone: Europe/Paris
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: bigquery-sync-${{ github.ref }}
+
+jobs:
+  sauvegarde:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: google
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+
+      - name: Récupérer les requêtes SQL
+        env:
+          DATAFORM_TOKEN: ${{ steps.google.outputs.access_token }}
+          DATAFORM_PROJECT: project-26afbcb3-e05b-4f75-9ac
+          DATAFORM_REGION: europe-west6
+          BIGQUERY_FOLDER: SQL-Stream-View
+          BIGQUERY_FOLDER_ID: ${{ vars.BIGQUERY_FOLDER_ID }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import unicodedata
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          project = os.environ['DATAFORM_PROJECT']
+          region = os.environ['DATAFORM_REGION']
+          base = f'projects/{project}/locations/{region}'
+          token = os.environ['DATAFORM_TOKEN']
+
+          def get(resource, **params):
+              url = f'https://dataform.googleapis.com/v1/{resource}'
+              if params:
+                  url += '?' + urlencode(params)
+              request = Request(url, headers={'Authorization': f'Bearer {token}'})
+              with urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          def entries(resource, key):
+              params = {}
+              while True:
+                  page = get(resource, **params)
+                  yield from page.get(key, [])
+                  if not page.get('nextPageToken'):
+                      return
+                  params = {'pageToken': page['nextPageToken']}
+
+          def slug(name):
+              ascii_name = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode()
+              return re.sub(r'[^a-z0-9]+', '-', ascii_name.lower()).strip('-')[:80] or 'requete'
+
+          def collect(folder, relative=Path()):
+              for entry in entries(folder + ':queryFolderContents', 'entries'):
+                  if child := entry.get('folder'):
+                      child_id = child['name'].rsplit('/', 1)[-1]
+                      yield from collect(child['name'], relative / f"{slug(child['displayName'])}-{child_id}")
+                  repo = entry.get('repository', {})
+                  if repo.get('labels', {}).get('single-file-asset-type') != 'sql':
+                      continue
+                  resource = repo['name']
+                  repo_id = resource.rsplit('/', 1)[-1]
+                  files = [item['file'] for item in entries(resource + ':queryDirectoryContents', 'directoryEntries')
+                           if item.get('file', '').lower().endswith('.sql')]
+                  if len(files) != 1:
+                      raise RuntimeError(f'Un fichier SQL attendu dans {resource}, trouvé : {len(files)}')
+                  payload = get(resource + ':readFile', path=files[0])
+                  filename = f"{slug(repo.get('displayName') or files[0][:-4])}-{repo_id}.sql"
+                  yield relative / filename, base64.b64decode(payload.get('contents', ''), validate=True)
+
+          folder_id = os.environ['BIGQUERY_FOLDER_ID']
+          if not re.fullmatch(r'[A-Za-z0-9_-]+', folder_id):
+              raise RuntimeError('La variable GitHub BIGQUERY_FOLDER_ID doit contenir l’identifiant du dossier.')
+          folder = f'{base}/folders/{folder_id}'
+          if get(folder).get('displayName') != os.environ['BIGQUERY_FOLDER']:
+              raise RuntimeError('Le nom du dossier BigQuery ne correspond pas au dossier configuré.')
+
+          queries = list(collect(folder))
+          if not queries:
+              raise RuntimeError('Aucune requête SQL accessible dans le dossier.')
+          for relative, content in queries:
+              destination = Path('sql/bigquery') / relative
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              destination.write_bytes(content)
+          print(f'{len(queries)} requête(s) SQL récupérée(s).')
+          PY
+
+      - name: Enregistrer les changements sur GitHub
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- sql/bigquery/
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m 'Sauvegarde des requêtes BigQuery'
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
